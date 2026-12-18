@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Painel da Estação — Monitor de Uptime</title>
+<style>
+  :root{
+    --verde:#1d3a2f; --verde2:#26503f; --creme:#f4ecd8; --papel:#fbf6e9;
+    --latao:#b98a3e; --tinta:#22302a; --vermelho:#b3392e; --ambar:#d99a26;
+    --sinal-verde:#3d8b5f; --cinza:#8a8d84;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#e8dfc8;color:var(--tinta);
+    font-family:Georgia,'Times New Roman',serif;}
+  header{background:linear-gradient(180deg,var(--verde2),var(--verde));
+    color:var(--creme);border-bottom:6px double var(--latao);
+    padding:26px 20px 20px;text-align:center}
+  header .linha{letter-spacing:.35em;font-size:12px;text-transform:uppercase;color:#d8c391}
+  h1{margin:6px 0 4px;font-size:clamp(28px,5vw,44px);letter-spacing:.04em;font-variant:small-caps}
+  header p{margin:0;font-style:italic;color:#e6dcc0}
+  main{max-width:1080px;margin:0 auto;padding:22px 16px 60px}
+  #alerta{display:none;background:#f7e3dd;border:2px solid var(--vermelho);
+    color:#6d1d15;border-radius:4px;padding:12px 16px;margin-bottom:16px;
+    font-weight:bold;box-shadow:0 2px 0 rgba(0,0,0,.15)}
+  #alerta.visivel{display:block}
+  .quadro{background:var(--verde);border:4px solid #14291f;border-radius:6px;
+    box-shadow:inset 0 0 0 2px var(--latao),0 10px 24px rgba(30,40,30,.35);
+    padding:14px;color:var(--creme)}
+  .quadro h2{margin:2px 4px 12px;font-variant:small-caps;letter-spacing:.18em;
+    font-size:15px;color:#d8c391;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  table{width:100%;border-collapse:collapse;font-family:'Courier New',monospace;font-size:15px}
+  th{ text-align:left;font-size:11px;letter-spacing:.22em;color:#cdb87f;
+    border-bottom:2px solid var(--latao);padding:6px 8px;text-transform:uppercase}
+  td{padding:11px 8px;border-bottom:1px dashed rgba(216,195,145,.35);vertical-align:middle}
+  tr:last-child td{border-bottom:none}
+  .semaforo{display:inline-flex;flex-direction:column;gap:3px;background:#101d16;
+    border:1px solid #000;border-radius:8px;padding:5px 6px;vertical-align:middle}
+  .luz{width:13px;height:13px;border-radius:50%;background:#33413a;box-shadow:inset 0 1px 2px rgba(0,0,0,.7)}
+  .luz.on-verde{background:var(--sinal-verde);box-shadow:0 0 8px rgba(61,139,95,.9)}
+  .luz.on-ambar{background:var(--ambar);box-shadow:0 0 8px rgba(217,154,38,.9)}
+  .luz.on-vermelho{background:var(--vermelho);box-shadow:0 0 8px rgba(179,57,46,.95)}
+  .destino{font-weight:bold;font-size:17px}
+  .url{color:#b9c9bc;font-size:12.5px;word-break:break-all}
+  .estado{font-variant:small-caps;letter-spacing:.12em;font-weight:bold}
+  .estado.no-ar{color:#9fd3ae}.estado.fora{color:#f0a49b}
+  .estado.lento{color:#f2cd7e}.estado.aguardando,.estado.pausado{color:#c9c9bd}
+  .erro{color:#f0a49b;font-size:12.5px}
+  .acoes button,.btn{background:var(--creme);color:var(--verde);border:2px solid var(--latao);
+    border-radius:3px;padding:5px 10px;font-family:inherit;font-weight:bold;cursor:pointer}
+  .acoes button:hover,.btn:hover{background:#fff7e0}
+  .acoes button.excluir{color:var(--vermelho)}
+  .historico{display:flex;gap:2px;align-items:flex-end;height:22px}
+  .historico span{width:5px;border-radius:1px;background:var(--sinal-verde)}
+  .historico span.falha{background:var(--vermelho)}
+  .historico span.lenta{background:var(--ambar)}
+  section.ficha{background:var(--papel);border:1px solid #cbbd96;border-radius:4px;
+    margin-top:22px;padding:20px;box-shadow:0 4px 14px rgba(60,50,20,.18);
+    background-image:repeating-linear-gradient(transparent,transparent 27px,rgba(185,138,62,.14) 28px)}
+  section.ficha h2{margin:0 0 4px;font-variant:small-caps;letter-spacing:.1em}
+  section.ficha p{margin:0 0 14px;font-style:italic;color:#5c665e}
+  form{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+  label{font-size:13px;font-weight:bold;letter-spacing:.05em;text-transform:uppercase;color:#4c5a50}
+  input,select{width:100%;margin-top:4px;padding:9px;border:1px solid #b3a37c;border-radius:3px;
+    background:#fffdf4;font-family:'Courier New',monospace;font-size:15px;color:var(--tinta)}
+  .btn-primario{background:var(--verde);color:var(--creme);border-color:var(--verde);padding:11px 18px;font-size:16px}
+  .btn-primario:hover{background:var(--verde2)}
+  #mensagem{margin-top:12px;font-weight:bold}
+  #mensagem.erro-msg{color:var(--vermelho)} #mensagem.ok-msg{color:var(--sinal-verde)}
+  footer{text-align:center;color:#6a705f;font-style:italic;margin-top:26px;font-size:14px}
+  #bilheteria{max-width:520px;margin:0 auto}
+  #bilheteria .abas{display:flex;gap:8px;margin-bottom:14px}
+  #bilheteria .abas button{flex:1}
+  #bilheteria .abas button.ativa{background:var(--verde);color:var(--creme);border-color:var(--verde)}
+  #bilheteria form{grid-template-columns:1fr}
+  #conta{display:none;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+    background:var(--papel);border:1px solid #cbbd96;border-radius:4px;padding:10px 16px;margin-bottom:16px}
+  #conta.visivel{display:flex}
+  #conta .quem{font-style:italic}
+  #mensagem-auth{margin-top:12px;font-weight:bold}
+  #mensagem-auth.erro-msg{color:var(--vermelho)} #mensagem-auth.ok-msg{color:var(--sinal-verde)}
+  [hidden]{display:none!important}
+  @media(max-width:760px){ .oculta-mobile{display:none} td,th{padding:8px 5px} }
+</style>
+</head>
+<body>
+<header>
+  <div class="linha">Companhia de Monitoramento · Linha Local</div>
+  <h1>Painel da Estação</h1>
+  <p>Quadro de partidas dos seus sites — quem está no ar, quem atrasou, quem não chegou.</p>
+</header>
+<main>
+  <div id="conta">
+    <span class="quem" id="quem"></span>
+    <button class="btn" type="button" id="botao-sair">Sair da estação</button>
+  </div>
+
+  <section class="ficha" id="bilheteria" hidden aria-label="Entrar ou criar conta">
+    <h2>Bilheteria</h2>
+    <p>Cria tua conta ou entra pra ver só os teus sites no quadro. Senha guardada com hash + salt, sessão por cookie — tudo local, sem serviço externo.</p>
+    <div class="abas">
+      <button class="btn ativa" type="button" id="aba-entrar">Entrar</button>
+      <button class="btn" type="button" id="aba-criar">Criar conta</button>
+    </div>
+    <form id="form-auth">
+      <label id="campo-nome" hidden>Nome<input name="nome" maxlength="80" autocomplete="name" placeholder="Seu nome"></label>
+      <label>E-mail<input name="email" type="email" required autocomplete="email" placeholder="voce@exemplo.com"></label>
+      <label>Senha<input name="senha" type="password" required minlength="8" autocomplete="current-password" placeholder="mín. 8 caracteres"></label>
+      <button class="btn-primario" type="submit" id="botao-auth">Entrar</button>
+    </form>
+    <div id="mensagem-auth" role="status"></div>
+  </section>
+
+  <div id="painel" hidden>
+  <div id="alerta" role="alert"></div>
+
+  <div class="quadro">
+    <h2><span>Partidas &amp; chegadas</span><span id="relogio"></span></h2>
+    <table>
+      <thead><tr>
+        <th>Sinal</th><th>Destino</th><th>Plataforma</th>
+        <th class="oculta-mobile">Atraso</th><th class="oculta-mobile">Pontualidade</th>
+        <th class="oculta-mobile">Últimas viagens</th><th></th>
+      </tr></thead>
+      <tbody id="linhas"><tr><td colspan="7">Carregando o quadro…</td></tr></tbody>
+    </table>
+  </div>
+
+  <section class="ficha">
+    <h2 id="titulo-form">Nova linha no quadro</h2>
+    <p>Cadastre um site para acompanhar. Só endereços públicos http/https — a estação não entra na rede interna de ninguém.</p>
+    <form id="form">
+      <label>Nome do site<input name="nome" required maxlength="80" placeholder="Meu portfólio"></label>
+      <label>URL<input name="url" required placeholder="https://exemplo.com.br" inputmode="url"></label>
+      <label>Checar a cada (segundos)<input name="intervaloSeg" type="number" min="10" max="86400" value="60"></label>
+      <label>Timeout (segundos)<input name="timeoutSeg" type="number" min="1" max="60" value="10"></label>
+      <label>Códigos HTTP aceitos<input name="codigosAceitos" value="200-399"></label>
+      <label>Palavra-chave (opcional)<input name="palavraChave" maxlength="120" placeholder="texto que precisa aparecer"></label>
+      <label>Monitoramento
+        <select name="ativo"><option value="true">Ativo</option><option value="false">Pausado</option></select>
+      </label>
+      <div style="align-self:end;display:flex;gap:8px">
+        <button class="btn-primario" type="submit" id="botao-salvar">Cadastrar</button>
+        <button class="btn" type="button" id="botao-cancelar" hidden>Cancelar edição</button>
+      </div>
+    </form>
+    <div id="mensagem" role="status"></div>
+  </section>
+  </div>
+  <footer>Monitor local em Go (só biblioteca padrão) · dados guardados na sua máquina · atualiza sozinho a cada 5 segundos</footer>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

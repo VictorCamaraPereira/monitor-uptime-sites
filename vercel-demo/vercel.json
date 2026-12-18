@@ -1,0 +1,1 @@
+{"$schema":"https://openapi.vercel.sh/vercel.json","functions":{"api/index.go":{"maxDuration":60}},"rewrites":[{"destination":"/api/index?__rota=$1","source":"/api/(.*)"}],"schedules":{"checar-sites":{"path":"/api/cron/checar","requestMethod":"GET","schedule":"*/15 * * * *"}}}

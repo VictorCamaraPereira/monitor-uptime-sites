@@ -1,0 +1,427 @@
+// ===== Demo online na Vercel (gerado — ver scripts/gerar-demo-vercel.py) =====
+//
+// Como funciona de verdade, sem fingir processo 24h:
+//   - A Vercel não mantém processo rodando: cada requisição acorda a
+//     função Go, que carrega o estado do banco, atende e salva de volta.
+//   - Banco persistente: Vercel Blob privado (JSON), via
+//     BLOB_READ_WRITE_TOKEN que a própria Vercel injeta ao conectar o
+//     store ao projeto. Sem token (teste local), cai pra arquivo.
+//   - Relógio: NÃO há agendador interno aqui. Quem chama
+//     GET /api/cron/checar de minuto em minuto é um cron externo
+//     gratuito (cron-job.org); a Vercel Schedules (beta, ~15 min no
+//     Hobby) fica como reserva. O endpoint só checa sites vencidos,
+//     então chamar a mais não martela site nenhum.
+//   - Concorrência: escrita condicional por ETag (x-if-match); se outra
+//     instância salvou no meio, recarrega e reaplica a requisição.
+
+const blobPathname = "monitor-uptime/dados.json"
+
+var errConflitoEstado = errors.New("estado mudou em outra instância")
+
+// estadoDemo = arquivoDados + metadados da rodada automática.
+type estadoDemo struct {
+	arquivoDados
+	UltimaRodadaCron *time.Time `json:"ultimaRodadaCron,omitempty"`
+	FonteUltimaCron  string     `json:"fonteUltimaCron,omitempty"`
+	TotalRodadasCron int        `json:"totalRodadasCron,omitempty"`
+}
+
+type bancoEstado interface {
+	carregar(ctx context.Context) (dados []byte, etag string, err error)
+	salvar(ctx context.Context, dados []byte, etag string) error
+	nome() string
+}
+
+func bancoAtual() bancoEstado {
+	if token := os.Getenv("BLOB_READ_WRITE_TOKEN"); token != "" {
+		return &bancoBlob{token: token}
+	}
+	caminho := os.Getenv("UPTIME_DADOS_FILE")
+	if caminho == "" {
+		caminho = filepath.Join(os.TempDir(), "monitor-uptime-dados.json")
+	}
+	return &bancoArquivo{caminho: caminho}
+}
+
+// --- Vercel Blob privado via REST (sem SDK, só stdlib) ---
+
+type bancoBlob struct{ token string }
+
+func (b *bancoBlob) nome() string { return "vercel-blob-privado" }
+
+func (b *bancoBlob) requisicao(ctx context.Context, metodo, url string, corpo io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, metodo, url, corpo)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+b.token)
+	req.Header.Set("x-api-version", "13")
+	return req, nil
+}
+
+func (b *bancoBlob) carregar(ctx context.Context) ([]byte, string, error) {
+	cliente := &http.Client{Timeout: 15 * time.Second}
+	listaURL := "https://blob.vercel-storage.com/?limit=1&prefix=" + url.QueryEscape(blobPathname)
+	req, err := b.requisicao(ctx, http.MethodGet, listaURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := cliente.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		corpo, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, "", fmt.Errorf("blob list HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(corpo)))
+	}
+	var lista struct {
+		Blobs []struct {
+			URL         string `json:"url"`
+			DownloadURL string `json:"downloadUrl"`
+			ETag        string `json:"etag"`
+			Pathname    string `json:"pathname"`
+		} `json:"blobs"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&lista); err != nil {
+		return nil, "", err
+	}
+	for _, blob := range lista.Blobs {
+		if blob.Pathname != blobPathname {
+			continue
+		}
+		endereco := blob.DownloadURL
+		if endereco == "" {
+			endereco = blob.URL
+		}
+		// cache=0 fura o CDN e lê da origem (useCache:false do SDK):
+		// sem isso a leitura pode vir velha e a sessão recém-criada
+		// "some" na requisição seguinte. Banco não pode ler stale.
+		if strings.Contains(endereco, "?") {
+			endereco += "&cache=0"
+		} else {
+			endereco += "?cache=0"
+		}
+		reqGet, err := b.requisicao(ctx, http.MethodGet, endereco, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		reqGet.Header.Set("Cache-Control", "no-cache")
+		respGet, err := cliente.Do(reqGet)
+		if err != nil {
+			return nil, "", err
+		}
+		defer respGet.Body.Close()
+		if respGet.StatusCode != http.StatusOK {
+			return nil, "", fmt.Errorf("blob get HTTP %d", respGet.StatusCode)
+		}
+		dados, err := io.ReadAll(io.LimitReader(respGet.Body, 16<<20))
+		return dados, blob.ETag, err
+	}
+	return nil, "", nil // ainda não existe: estado vazio
+}
+
+func (b *bancoBlob) salvar(ctx context.Context, dados []byte, etag string) error {
+	cliente := &http.Client{Timeout: 15 * time.Second}
+	putURL := "https://blob.vercel-storage.com/?pathname=" + url.QueryEscape(blobPathname)
+	req, err := b.requisicao(ctx, http.MethodPut, putURL, bytes.NewReader(dados))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("x-vercel-blob-access", "private")
+	req.Header.Set("x-allow-overwrite", "1")
+	req.Header.Set("x-add-random-suffix", "0")
+	req.Header.Set("x-content-type", "application/json")
+	req.Header.Set("x-cache-control-max-age", "0")
+	if etag != "" {
+		req.Header.Set("x-if-match", etag)
+	}
+	req.ContentLength = int64(len(dados))
+	resp, err := cliente.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
+		return errConflitoEstado
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		corpo, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("blob put HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(corpo)))
+	}
+	return nil
+}
+
+// --- Arquivo local (teste fora da Vercel, sem token do Blob) ---
+
+type bancoArquivo struct{ caminho string }
+
+func (b *bancoArquivo) nome() string { return "arquivo-local" }
+
+func hashEstado(dados []byte) string {
+	soma := sha256.Sum256(dados)
+	return hex.EncodeToString(soma[:])
+}
+
+func (b *bancoArquivo) carregar(context.Context) ([]byte, string, error) {
+	dados, err := os.ReadFile(b.caminho)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return dados, hashEstado(dados), nil
+}
+
+func (b *bancoArquivo) salvar(_ context.Context, dados []byte, etag string) error {
+	if etag != "" {
+		atual, err := os.ReadFile(b.caminho)
+		if err == nil && hashEstado(atual) != etag {
+			return errConflitoEstado
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(b.caminho), 0o755); err != nil {
+		return err
+	}
+	tmp := b.caminho + ".tmp"
+	if err := os.WriteFile(tmp, dados, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, b.caminho)
+}
+
+// --- Limite de uso (a demo é pública; checagem é GET pra fora) ---
+
+var (
+	limiteMu    sync.Mutex
+	limiteJanela = map[string][]time.Time{}
+)
+
+func permitirRequisicao(r *http.Request) bool {
+	ip := r.Header.Get("x-forwarded-for")
+	if i := strings.Index(ip, ","); i >= 0 {
+		ip = ip[:i]
+	}
+	if ip = strings.TrimSpace(ip); ip == "" {
+		ip = r.RemoteAddr
+	}
+	limite := 240
+	switch {
+	case r.URL.Path == "/api/cron/checar":
+		limite = 30
+	case strings.HasSuffix(r.URL.Path, "/checar"):
+		limite = 60
+	case strings.HasPrefix(r.URL.Path, "/api/auth/"):
+		limite = 30
+	}
+	agora := time.Now()
+	limiteMu.Lock()
+	defer limiteMu.Unlock()
+	if len(limiteJanela) > 10000 {
+		limiteJanela = map[string][]time.Time{}
+	}
+	chave := ip + " " + r.URL.Path
+	recentes := limiteJanela[chave][:0]
+	for _, t := range limiteJanela[chave] {
+		if agora.Sub(t) < time.Minute {
+			recentes = append(recentes, t)
+		}
+	}
+	if len(recentes) >= limite {
+		limiteJanela[chave] = recentes
+		return false
+	}
+	limiteJanela[chave] = append(recentes, agora)
+	return true
+}
+
+// --- Rodada automática (relógio externo) ---
+
+var (
+	cronMu         sync.Mutex
+	ultimaRodadaNaInstancia time.Time
+)
+
+func fonteDoCron(r *http.Request) string {
+	ua := strings.ToLower(r.UserAgent())
+	switch {
+	case strings.Contains(ua, "cron-job"):
+		return "cron-job.org"
+	case strings.Contains(ua, "vercel"):
+		return "vercel-schedules"
+	default:
+		return "chamada-manual-ou-outro"
+	}
+}
+
+// tratarCron checa só os sites vencidos, em paralelo, dentro do
+// orçamento de ~25s (o cron-job.org corta a execução em 30s).
+// Não devolve nome/URL de site de ninguém: só contagens.
+func tratarCron(w http.ResponseWriter, r *http.Request, srv *servidor, estado *estadoDemo) {
+	if segredo := os.Getenv("CRON_SECRET"); segredo != "" {
+		esperado := "Bearer " + segredo
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(esperado)) != 1 {
+			escreverErro(w, http.StatusUnauthorized, errors.New("cron não autorizado"))
+			return
+		}
+	}
+	agora := time.Now()
+	cronMu.Lock()
+	if agora.Sub(ultimaRodadaNaInstancia) < 15*time.Second {
+		cronMu.Unlock()
+		escreverJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "ignorado": "rodada muito recente nesta instância",
+			"em": agora.Format(time.RFC3339),
+		})
+		return
+	}
+	ultimaRodadaNaInstancia = agora
+	cronMu.Unlock()
+
+	devidos := srv.loja.devidos(agora)
+	ctx, cancelar := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancelar()
+	semaforo := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	checados, noAr := 0, 0
+	for _, site := range devidos {
+		wg.Add(1)
+		go func(site Site) {
+			defer wg.Done()
+			select {
+			case semaforo <- struct{}{}:
+				defer func() { <-semaforo }()
+			case <-ctx.Done():
+				return
+			}
+			if site.TimeoutSeg > 10 {
+				site.TimeoutSeg = 10 // cabe no orçamento da rodada
+			}
+			c := srv.verificador.checar(ctx, site)
+			if _, err := srv.loja.registrarChecagem(site.ID, c); err == nil {
+				mu.Lock()
+				checados++
+				if c.NoAr {
+					noAr++
+				}
+				mu.Unlock()
+			}
+		}(site)
+	}
+	wg.Wait()
+
+	estado.UltimaRodadaCron = &agora
+	estado.FonteUltimaCron = fonteDoCron(r)
+	estado.TotalRodadasCron++
+	escreverJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "em": agora.Format(time.RFC3339),
+		"devidos": len(devidos), "checados": checados,
+		"noAr": noAr, "fora": checados - noAr,
+		"fonte": estado.FonteUltimaCron,
+	})
+}
+
+// Handler é a função serverless da Vercel (api/index.go).
+func Handler(w http.ResponseWriter, r *http.Request) {
+	// O rewrite do vercel.json manda /api/<rota> pra cá com ?__rota=<rota>.
+	if rota := r.URL.Query().Get("__rota"); rota != "" {
+		r.URL.Path = "/api/" + strings.TrimPrefix(rota, "/")
+		q := r.URL.Query()
+		q.Del("__rota")
+		r.URL.RawQuery = q.Encode()
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/") {
+		escreverErro(w, http.StatusNotFound, errors.New("rota não encontrada"))
+		return
+	}
+	if !permitirRequisicao(r) {
+		escreverErro(w, http.StatusTooManyRequests, errors.New("muitas requisições — espera um minuto, mano"))
+		return
+	}
+	var corpo []byte
+	if r.Body != nil {
+		corpo, _ = io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		r.Body.Close()
+	}
+	banco := bancoAtual()
+
+	for tentativa := 0; tentativa < 3; tentativa++ {
+		bruto, etag, err := banco.carregar(r.Context())
+		if err != nil {
+			escreverErro(w, http.StatusInternalServerError, fmt.Errorf("banco indisponível: %v", err))
+			return
+		}
+		var estado estadoDemo
+		if len(bytes.TrimSpace(bruto)) > 0 {
+			if err := json.Unmarshal(bruto, &estado); err != nil {
+				escreverErro(w, http.StatusInternalServerError, fmt.Errorf("estado corrompido: %v", err))
+				return
+			}
+		}
+		antes, _ := json.Marshal(estado)
+
+		loja := &loja{permitirPrivados: false, semearAoCriar: true}
+		loja.sites = estado.Sites
+		loja.usuarios = estado.Usuarios
+		agora := time.Now()
+		for _, sessao := range estado.Sessoes {
+			if agora.Before(sessao.ExpiraEm) {
+				loja.sessoes = append(loja.sessoes, sessao)
+			}
+		}
+		srv := &servidor{loja: loja, verificador: novoVerificador(false)}
+
+		req := r.Clone(r.Context())
+		req.Body = io.NopCloser(bytes.NewReader(corpo))
+		req.ContentLength = int64(len(corpo))
+		rec := httptest.NewRecorder()
+		switch req.URL.Path {
+		case "/api/cron/checar":
+			cabecalhosSeguranca(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tratarCron(w, r, srv, &estado)
+			})).ServeHTTP(rec, req)
+		case "/api/status":
+			escreverJSON(rec, http.StatusOK, map[string]any{
+				"ok":               true,
+				"agora":            agora.Format(time.RFC3339),
+				"persistencia":     banco.nome(),
+				"ultimaRodadaCron": estado.UltimaRodadaCron,
+				"fonteUltimaCron":  estado.FonteUltimaCron,
+				"totalRodadasCron": estado.TotalRodadasCron,
+				"relogio":          "externo (cron-job.org de minuto em minuto) + reserva Vercel Schedules ~15min; sem processo 24h",
+			})
+		default:
+			srv.rotas().ServeHTTP(rec, req)
+		}
+
+		estado.Sites = loja.sites
+		estado.Usuarios = loja.usuarios
+		estado.Sessoes = loja.sessoes
+		depois, _ := json.Marshal(estado)
+		if !bytes.Equal(antes, depois) {
+			if err := banco.salvar(r.Context(), depois, etag); err != nil {
+				if errors.Is(err, errConflitoEstado) {
+					continue // outra instância salvou: recarrega e reaplica
+				}
+				escreverErro(w, http.StatusInternalServerError, fmt.Errorf("não consegui salvar no banco: %v", err))
+				return
+			}
+		}
+		// Entrega a resposta gravada; cookie ganha Secure atrás do HTTPS.
+		for chave, valores := range rec.Header() {
+			for _, valor := range valores {
+				if chave == "Set-Cookie" && r.Header.Get("x-forwarded-proto") == "https" &&
+					!strings.Contains(valor, "; Secure") {
+					valor += "; Secure"
+				}
+				w.Header().Add(chave, valor)
+			}
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+		return
+	}
+	escreverErro(w, http.StatusConflict, errors.New("conflito de escrita — tenta de novo"))
+}
